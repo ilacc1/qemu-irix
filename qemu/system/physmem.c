@@ -927,11 +927,17 @@ bool physical_memory_get_dirty_flag(ram_addr_t addr, unsigned client)
 
 bool physical_memory_is_clean(ram_addr_t addr)
 {
-    bool vga = physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_VGA);
-    bool code = physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_CODE);
-    bool migration =
-        physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_MIGRATION);
-    return !(vga && code && migration);
+    /*
+     * The page is clean if any client bitmap is clear.  Check them
+     * lazily: clean pages, the common TLB-fill case, need only one.
+     */
+    if (!physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_VGA)) {
+        return true;
+    }
+    if (!physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_CODE)) {
+        return true;
+    }
+    return !physical_memory_get_dirty_flag(addr, DIRTY_MEMORY_MIGRATION);
 }
 
 static bool physical_memory_all_dirty(ram_addr_t start, ram_addr_t length,

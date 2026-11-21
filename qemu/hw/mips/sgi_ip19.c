@@ -67,9 +67,10 @@ static bool ip19_debug_enabled(void)
 
 #define IP19_DPRINT(...)     do { if (ip19_debug_enabled()) fprintf(stderr, "ip19: " __VA_ARGS__); } while (0)
 
-/* Up to two 4-CPU IP19 boards (Challenge L); single-board ip19 uses 4. */
-#define IP19_MAX_CPUS       8
+/* Everest takes up to thirteen 4-CPU IP19 boards (52 CPUs). */
+#define IP19_MAX_CPUS       52
 #define IP19_CPUS_PER_BOARD 4
+#define IP19_MAX_BOARDS     (IP19_MAX_CPUS / IP19_CPUS_PER_BOARD)
 #define IP19_MAX_SLOTS      16
 #define IP19_CFG_REGS       256
 
@@ -238,15 +239,10 @@ static bool ip19_debug_enabled(void)
 #define IO4_ADAP_SCIP       0x1d
 #define IO4_ADAP_EPC        0x0e
 
+/* Single-board IP19 (Everest) slots. */
 #define IP19_SLOT_CPU       1
 #define IP19_SLOT_MC3       2
 #define IP19_SLOT_IO4       3
-/* Challenge L (two CPU boards): CPU boards in slots 2 and 3, MC3 slot 1,
- * main IO4 slot 5 (IP19_SMP.md slot map). */
-#define IP19_L_CPU_SLOT0    2
-#define IP19_L_CPU_SLOT1    3
-#define IP19_L_MC3_SLOT     1
-#define IP19_L_IO4_SLOT     5
 
 #define IO4_EBUSERROR_BADIOA   0x0008
 #define IO4_EBUSERROR_STICKY   0x0001
@@ -270,6 +266,56 @@ static bool ip19_debug_enabled(void)
 
 #define TYPE_SGI_IP19_MACHINE MACHINE_TYPE_NAME("ip19")
 OBJECT_DECLARE_SIMPLE_TYPE(SGI_IP19State, SGI_IP19_MACHINE)
+
+/* The CPU-capable slots and the fixed MC3/IO4 slots for one chassis. */
+typedef struct IP19Layout {
+    const unsigned *cpu_slots;
+    unsigned cpu_slot_count;
+    unsigned mc3_slot;
+    unsigned io4_slot;
+} IP19Layout;
+
+typedef struct SGI_IP19Class {
+    MachineClass parent_class;
+    const IP19Layout *layout;
+} SGI_IP19Class;
+
+#define SGI_IP19_CLASS(oc) \
+    OBJECT_CLASS_CHECK(SGI_IP19Class, (oc), TYPE_SGI_IP19_MACHINE)
+#define SGI_IP19_GET_CLASS(obj) \
+    OBJECT_GET_CLASS(SGI_IP19Class, (obj), TYPE_SGI_IP19_MACHINE)
+
+static const unsigned ip19_cpu_slots[] = { IP19_SLOT_CPU };
+static const unsigned ip19_l_cpu_slots[] = { 2, 3, 4 };
+/*
+ * The XL backplane accepts CPU boards in slots 1-13; MC3 and the main IO4
+ * take the last two slots.  Nine boards (36 CPUs) is the physical XL
+ * maximum; the Everest software limit is 52, allowed here for testing.
+ */
+static const unsigned ip19_xl_cpu_slots[] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+};
+
+static const IP19Layout ip19_layout = {
+    .cpu_slots = ip19_cpu_slots,
+    .cpu_slot_count = ARRAY_SIZE(ip19_cpu_slots),
+    .mc3_slot = IP19_SLOT_MC3,
+    .io4_slot = IP19_SLOT_IO4,
+};
+
+static const IP19Layout ip19_l_layout = {
+    .cpu_slots = ip19_l_cpu_slots,
+    .cpu_slot_count = ARRAY_SIZE(ip19_l_cpu_slots),
+    .mc3_slot = 1,
+    .io4_slot = 5,
+};
+
+static const IP19Layout ip19_xl_layout = {
+    .cpu_slots = ip19_xl_cpu_slots,
+    .cpu_slot_count = ARRAY_SIZE(ip19_xl_cpu_slots),
+    .mc3_slot = 14,
+    .io4_slot = 15,
+};
 
 typedef struct IP19CmpTimer {
     struct SGI_IP19State *s;
@@ -315,12 +361,12 @@ struct SGI_IP19State {
     uint64_t ip[IP19_MAX_CPUS][2];
     bool bm_claimed;
     bool reset_armed;   /* the first reset runs during init, before vCPUs start */
+    unsigned cpu_count;
     unsigned board_count;
     unsigned cpu_slot[IP19_MAX_CPUS];
     unsigned cpu_slice[IP19_MAX_CPUS];
     unsigned mc3_slot;
     unsigned io4_slot;
-    bool rtc_started;   /* CC counter starts on SYNC_DEST (two-board) */
     uint64_t grp_pending[64][2];
     uint64_t grp_delivered[64][IP19_MAX_CPUS][2];
     uint64_t ile[IP19_MAX_CPUS];
@@ -333,8 +379,14 @@ struct SGI_IP19State {
     IP19CmpTimer cmp_ctx[IP19_MAX_CPUS];
     uint64_t wgdst[IP19_MAX_CPUS];
     uint64_t wgcntrl[IP19_MAX_CPUS];
-    uint64_t cc_ertoip;
-    uint64_t cc_eccsb_dis;
+    /*
+     * Every slice runs the CC self-test independently.  Keep its
+     * read/write registers per vCPU so simultaneous tests cannot
+     * clobber each other and send a CPU into the LED failure loop.
+     */
+    uint64_t cc_ertoip[IP19_MAX_CPUS];
+    uint64_t cc_eccsb_dis[IP19_MAX_CPUS];
+    uint64_t led_value[IP19_MAX_CPUS];
     uint64_t pgbren;
     uint64_t epc_imask;
     uint64_t epc_ipend;
@@ -373,8 +425,8 @@ struct SGI_IP19State {
     uint8_t cc_uart_rxq[IP19_MAX_CPUS][64];
     unsigned cc_uart_rxq_head[IP19_MAX_CPUS];
     unsigned cc_uart_rxq_tail[IP19_MAX_CPUS];
-    uint8_t cc_cmd[32];
-    unsigned cc_cmd_len;
+    uint8_t cc_cmd[IP19_MAX_CPUS][32];
+    unsigned cc_cmd_len[IP19_MAX_CPUS];
 };
 
 static void ip19_epc_update_irq(SGI_IP19State *s);
@@ -430,7 +482,7 @@ static int ip19_cpu_for_slot(SGI_IP19State *s, unsigned slot, unsigned slice)
 {
     unsigned i;
 
-    for (i = 0; i < IP19_MAX_CPUS; i++) {
+    for (i = 0; i < s->cpu_count; i++) {
         if (s->cpu_slot[i] == slot && s->cpu_slice[i] == slice) {
             return (int)i;
         }
@@ -784,13 +836,13 @@ static MemTxResult ip19_cc_read(void *opaque, hwaddr off, uint64_t *data,
         }
         break;
     case CC_ERTOIP:
-        ret = s->cc_ertoip;
+        ret = s->cc_ertoip[cpu];
         break;
     case CC_CERTOIP:
         ret = 0;
         break;
     case CC_ECCSB_DIS:
-        ret = s->cc_eccsb_dis;
+        ret = s->cc_eccsb_dis[cpu];
         break;
     case CC_RO_COMPARE:
         ret = 0;
@@ -915,13 +967,13 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
         ip19_update_irq(s, cpu);
         break;
     case CC_ERTOIP:
-        s->cc_ertoip = val;
+        s->cc_ertoip[cpu] = val;
         break;
     case CC_CERTOIP:
-        s->cc_ertoip = 0;
+        s->cc_ertoip[cpu] = 0;
         break;
     case CC_ECCSB_DIS:
-        s->cc_eccsb_dis = val;
+        s->cc_eccsb_dis[cpu] = val;
         break;
     case CC_CEL:
         s->cel[cpu] = val;
@@ -983,16 +1035,16 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
          * GET requests, and accepts SET commands such as SC_MESSAGE.
          */
         if (ch == 0x18) {                 /* SC_ESCAPE */
-            s->cc_cmd_len = 0;
-            s->cc_cmd[s->cc_cmd_len++] = ch;
-        } else if (s->cc_cmd_len) {
-            if (s->cc_cmd_len < sizeof(s->cc_cmd)) {
-                s->cc_cmd[s->cc_cmd_len++] = ch;
+            s->cc_cmd_len[cpu] = 0;
+            s->cc_cmd[cpu][s->cc_cmd_len[cpu]++] = ch;
+        } else if (s->cc_cmd_len[cpu]) {
+            if (s->cc_cmd_len[cpu] < sizeof(s->cc_cmd[cpu])) {
+                s->cc_cmd[cpu][s->cc_cmd_len[cpu]++] = ch;
             }
             if (ch == 0x0a) {             /* SC_TERM */
-                if (s->cc_cmd_len >= 4 && s->cc_cmd[1] == 0x47) {
-                    uint8_t seq = s->cc_cmd[2];
-                    uint8_t type = s->cc_cmd[3];
+                if (s->cc_cmd_len[cpu] >= 4 && s->cc_cmd[cpu][1] == 0x47) {
+                    uint8_t seq = s->cc_cmd[cpu][2];
+                    uint8_t type = s->cc_cmd[cpu][3];
 
                     ip19_cc_uart_push_cpu(s, cpu, 0x52);    /* SC_RESP */
                     ip19_cc_uart_push_cpu(s, cpu, seq);
@@ -1018,17 +1070,18 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
                         ip19_cc_uart_push_cpu(s, cpu, 'N');  /* no length */
                     }
                     ip19_cc_uart_push_cpu(s, cpu, 0);
-                } else if (s->cc_cmd_len >= 4 && s->cc_cmd[1] == 0x53) {
-                    switch (s->cc_cmd[2]) {
+                } else if (s->cc_cmd_len[cpu] >= 4 &&
+                           s->cc_cmd[cpu][1] == 0x53) {
+                    switch (s->cc_cmd[cpu][2]) {
                     case 0x53: {                     /* SC_SERIAL */
-                        unsigned len = s->cc_cmd_len - 4;
+                        unsigned len = s->cc_cmd_len[cpu] - 4;
                         unsigned i;
 
                         if (len > sizeof(s->sysctlr_serial) - 1) {
                             len = sizeof(s->sysctlr_serial) - 1;
                         }
                         for (i = 0; i < len; i++) {
-                            s->sysctlr_serial[i] = s->cc_cmd[3 + i];
+                            s->sysctlr_serial[i] = s->cc_cmd[cpu][3 + i];
                         }
                         s->sysctlr_serial[i] = '\0';
                         break;
@@ -1041,7 +1094,7 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
                         break;
                     }
                 }
-                s->cc_cmd_len = 0;
+                s->cc_cmd_len[cpu] = 0;
             }
         }
         /* Interrupt only when a sysctlr reply is queued, not on every write. */
@@ -2533,6 +2586,38 @@ static const MemoryRegionOps ip19_ram_ops = {
     },
 };
 
+/* Each IP19 slice has its own write-only status LEDs. */
+static MemTxResult ip19_led_read(void *opaque, hwaddr off, uint64_t *data,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    *data = 0;
+    return MEMTX_OK;
+}
+
+static MemTxResult ip19_led_write(void *opaque, hwaddr off, uint64_t val,
+                                  unsigned size, MemTxAttrs attrs)
+{
+    SGI_IP19State *s = opaque;
+    unsigned cpu = ip19_attached_cpu(attrs);
+
+    s->led_value[cpu] = val;
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps ip19_led_ops = {
+    .read_with_attrs = ip19_led_read,
+    .write_with_attrs = ip19_led_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
 static MemTxResult ip19_sync_read(void *opaque, hwaddr off, uint64_t *data,
                                   unsigned size, MemTxAttrs attrs)
 {
@@ -2761,6 +2846,7 @@ static void ip19_prom_load(SGI_IP19State *s, MachineState *machine)
 static void sgi_ip19_init(MachineState *machine)
 {
     SGI_IP19State *s = SGI_IP19_MACHINE(machine);
+    const IP19Layout *layout = SGI_IP19_GET_CLASS(machine)->layout;
     MemoryRegion *sysmem = get_system_memory();
     Clock *cpuclk;
     int i, j;
@@ -2772,18 +2858,24 @@ static void sgi_ip19_init(MachineState *machine)
     clock_set_hz(cpuclk, IP19_CPU_HZ);
 
     /*
-     * More than four CPUs selects the two-board Challenge L layout:
-     * CPU boards in slots 2 and 3, MC3 in slot 1, main IO4 in slot 5.
-     * The single-board machine keeps its original slots 1/2/3.
+     * The machine class selects the chassis slot table.  Pack four CPUs per
+     * board and take the board slots from that table; the CPU index no
+     * longer implies a fixed slot.
      */
-    if (machine->smp.cpus > IP19_CPUS_PER_BOARD) {
-        s->board_count = 2;
-        s->mc3_slot = IP19_L_MC3_SLOT;
-        s->io4_slot = IP19_L_IO4_SLOT;
-    } else {
-        s->board_count = 1;
-        s->mc3_slot = IP19_SLOT_MC3;
-        s->io4_slot = IP19_SLOT_IO4;
+    {
+        unsigned boards = (machine->smp.cpus + IP19_CPUS_PER_BOARD - 1) /
+                          IP19_CPUS_PER_BOARD;
+
+        if (!layout || boards > layout->cpu_slot_count) {
+            error_report("ip19: %u CPUs need %u CPU boards, but this machine "
+                         "has %u CPU slots", machine->smp.cpus, boards,
+                         layout ? layout->cpu_slot_count : 0);
+            exit(1);
+        }
+        s->cpu_count = machine->smp.cpus;
+        s->board_count = boards;
+        s->mc3_slot = layout->mc3_slot;
+        s->io4_slot = layout->io4_slot;
     }
 
     for (i = 0; i < machine->smp.cpus; i++) {
@@ -2791,12 +2883,7 @@ static void sgi_ip19_init(MachineState *machine)
         MIPSCPU *cpu = mips_cpu_create_with_clock(machine->cpu_type, cpuclk,
                                                   TARGET_BIG_ENDIAN);
 
-        if (s->board_count > 1) {
-            s->cpu_slot[i] = board == 0 ? IP19_L_CPU_SLOT0
-                                        : IP19_L_CPU_SLOT1;
-        } else {
-            s->cpu_slot[i] = IP19_SLOT_CPU;
-        }
+        s->cpu_slot[i] = layout->cpu_slots[board];
         s->cpu_slice[i] = i % IP19_CPUS_PER_BOARD;
 
         /*
@@ -2842,7 +2929,6 @@ static void sgi_ip19_init(MachineState *machine)
     s->cc_uart_rx = 0;
     s->cc_uart_rx_ready = false;
     s->rtc_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-    s->rtc_started = false;
     s->epc_rtc_base_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
     s->epc_rtc_base_sec = (int64_t)time(NULL);
     memset(s->epc_rtc_regs, 0, sizeof(s->epc_rtc_regs));
@@ -2983,7 +3069,7 @@ static void sgi_ip19_init(MachineState *machine)
                           IP19_EAROM_SIZE);
     memory_region_add_subregion(sysmem, IP19_LOCAL_ALIAS(IP19_EAROM_BASE), &s->earom);
 
-    memory_region_init_io(&s->led, NULL, &ip19_ram_ops, s, "ip19.led",
+    memory_region_init_io(&s->led, NULL, &ip19_led_ops, s, "ip19.led",
                           IP19_LED_SIZE);
     memory_region_add_subregion(sysmem, IP19_LOCAL_ALIAS(IP19_LED_BASE), &s->led);
 
@@ -3104,7 +3190,6 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
          * time-of-day is separate and keeps wall-clock time.
          */
         s->rtc_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-        s->rtc_started = false;
         /*
          * Re-base the EPC time-of-day on the host clock as at startup.
          * The guest can rewrite the RTC through the SET registers, and a
@@ -3128,8 +3213,9 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
         s->io4_error_vector = 0;
         memset(s->wgdst, 0, sizeof(s->wgdst));
         memset(s->wgcntrl, 0, sizeof(s->wgcntrl));
-        s->cc_ertoip = 0;
-        s->cc_eccsb_dis = 0;
+        memset(s->cc_ertoip, 0, sizeof(s->cc_ertoip));
+        memset(s->cc_eccsb_dis, 0, sizeof(s->cc_eccsb_dis));
+        memset(s->led_value, 0, sizeof(s->led_value));
         s->pgbren = 0;
         /*
          * The PROM stops at "hardware inventory has changed, press Enter"
@@ -3141,10 +3227,10 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
         s->epc_nvram[EPC_NV_INVENT_VALID] = 0;
         s->epc_nvram[EPC_NV_NEW_CHECKSUM] = ip19_nv_new_checksum(s);
         s->bm_claimed = false;
-        s->cc_cmd_len = 0;
         s->cc_uart_rx = 0;
         s->cc_uart_rx_ready = false;
         for (i = 0; i < IP19_MAX_CPUS; i++) {
+            s->cc_cmd_len[i] = 0;
             s->cc_uart_rxq_head[i] = 0;
             s->cc_uart_rxq_tail[i] = 0;
         }
@@ -3189,7 +3275,9 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
 static void sgi_ip19_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+    SGI_IP19Class *imc = SGI_IP19_CLASS(oc);
 
+    imc->layout = &ip19_layout;
     mc->desc = "SGI IP19 (Everest Challenge/Onyx)";
     mc->init = sgi_ip19_init;
     mc->reset = sgi_ip19_reset;
@@ -3203,21 +3291,40 @@ static void sgi_ip19_class_init(ObjectClass *oc, const void *data)
 static void sgi_ip19_l_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+    SGI_IP19Class *imc = SGI_IP19_CLASS(oc);
 
-    mc->desc = "SGI IP19 two-board (Challenge L)";
+    imc->layout = &ip19_l_layout;
+    mc->desc = "SGI IP19 Challenge L (up to three CPU boards)";
     mc->init = sgi_ip19_init;
     mc->reset = sgi_ip19_reset;
-    mc->max_cpus = IP19_MAX_CPUS;
-    mc->default_cpus = IP19_MAX_CPUS;
+    mc->max_cpus = ip19_l_layout.cpu_slot_count * IP19_CPUS_PER_BOARD;
+    mc->default_cpus = 8;
     mc->default_cpu_type = MIPS_CPU_TYPE_NAME("R4400SC");
     mc->default_ram_size = 4 * GiB;
     mc->default_ram_id = "sgi_ip19_l.ram";
+}
+
+static void sgi_ip19_xl_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    SGI_IP19Class *imc = SGI_IP19_CLASS(oc);
+
+    imc->layout = &ip19_xl_layout;
+    mc->desc = "SGI IP19 rack (Challenge XL)";
+    mc->init = sgi_ip19_init;
+    mc->reset = sgi_ip19_reset;
+    mc->max_cpus = IP19_MAX_CPUS;
+    mc->default_cpus = 8;
+    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("R4400SC");
+    mc->default_ram_size = 4 * GiB;
+    mc->default_ram_id = "sgi_ip19_xl.ram";
 }
 
 static const TypeInfo sgi_ip19_type = {
     .name = TYPE_SGI_IP19_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(SGI_IP19State),
+    .class_size = sizeof(SGI_IP19Class),
     .class_init = sgi_ip19_class_init,
 };
 
@@ -3227,10 +3334,17 @@ static const TypeInfo sgi_ip19_l_type = {
     .class_init = sgi_ip19_l_class_init,
 };
 
+static const TypeInfo sgi_ip19_xl_type = {
+    .name = MACHINE_TYPE_NAME("ip19-xl"),
+    .parent = TYPE_SGI_IP19_MACHINE,
+    .class_init = sgi_ip19_xl_class_init,
+};
+
 static void sgi_ip19_machine_init(void)
 {
     type_register_static(&sgi_ip19_type);
     type_register_static(&sgi_ip19_l_type);
+    type_register_static(&sgi_ip19_xl_type);
 }
 
 type_init(sgi_ip19_machine_init)

@@ -1235,6 +1235,8 @@ typedef struct CPUArchState {
     /* Fields from here on are preserved across CPU reset. */
 #if !defined(CONFIG_USER_ONLY)
     CPUMIPSTLBContext *tlb;
+    /* Last matched r4k entry; fully revalidated before use. */
+    int r4k_last_tlb;
     qemu_irq irq[8];
     MemoryRegion *itc_tag; /* ITC Configuration Tags */
 

@@ -391,6 +391,65 @@ static int fixed_mmu_map_address(CPUMIPSState *env, hwaddr *physical,
     return TLBRET_MATCH;
 }
 
+static inline int r4k_map_entry(CPUMIPSState *env, r4k_tlb_t *tlb,
+                                target_ulong address, uint32_t mmid, bool mi,
+                                MMUAccessType access_type, hwaddr *physical,
+                                int *prot)
+{
+    /* 1k pages are not supported. */
+    target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+    target_ulong tag = address & ~mask;
+    target_ulong VPN = tlb->VPN & ~mask;
+    uint32_t tlb_mmid;
+#if defined(TARGET_MIPS64)
+    tag &= env->SEGMask;
+#endif
+
+    /* Check ASID/MMID, virtual page number & size */
+    tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
+    if (!(tlb->G == 1 || tlb_mmid == mmid) || VPN != tag || tlb->EHINV) {
+        return TLBRET_NOMATCH;
+    }
+
+    /* TLB match */
+    int n = !!(address & mask & ~(mask >> 1));
+
+    if (env_archcpu(env)->ip19_io4_window) {
+        /*
+         * A user mapping of a device page (for example flashio's
+         * /dev/mmem mapping of the CC RTC) is reached through a
+         * TLB entry whose cache algorithm is uncached.  Remember
+         * that so the IP19 device-window decode can distinguish
+         * it from an ordinary cached reference to the same low
+         * physical RAM page.
+         */
+        env_archcpu(env)->ip19_tlb_uncached =
+            (n ? tlb->C1 : tlb->C0) == 2;
+    }
+    /* Check access rights */
+    if (!(n ? tlb->V1 : tlb->V0)) {
+        return TLBRET_INVALID;
+    }
+    if (access_type == MMU_INST_FETCH && (n ? tlb->XI1 : tlb->XI0)) {
+        return TLBRET_XI;
+    }
+    if (access_type == MMU_DATA_LOAD && (n ? tlb->RI1 : tlb->RI0)) {
+        return TLBRET_RI;
+    }
+    if (access_type != MMU_DATA_STORE || (n ? tlb->D1 : tlb->D0)) {
+        *physical = tlb->PFN[n] | (address & (mask >> 1));
+        *prot = PAGE_READ;
+        if (n ? tlb->D1 : tlb->D0) {
+            *prot |= PAGE_WRITE;
+        }
+        if (!(n ? tlb->XI1 : tlb->XI0)) {
+            *prot |= PAGE_EXEC;
+        }
+        return TLBRET_MATCH;
+    }
+    return TLBRET_DIRTY;
+}
+
 /* MIPS32/MIPS64 R4000-style MMU emulation */
 static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
                            target_ulong address, MMUAccessType access_type)
@@ -398,59 +457,25 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
     uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
     uint32_t MMID = env->CP0_MemoryMapID;
     bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
-    uint32_t tlb_mmid;
     int i;
 
     MMID = mi ? MMID : (uint32_t) ASID;
 
-    for (i = 0; i < env->tlb->tlb_in_use; i++) {
-        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-        target_ulong tag = address & ~mask;
-        target_ulong VPN = tlb->VPN & ~mask;
-#if defined(TARGET_MIPS64)
-        tag &= env->SEGMask;
-#endif
+    i = env->r4k_last_tlb;
+    if (i >= 0 && i < env->tlb->tlb_in_use) {
+        int ret = r4k_map_entry(env, &env->tlb->mmu.r4k.tlb[i], address,
+                                MMID, mi, access_type, physical, prot);
+        if (ret != TLBRET_NOMATCH) {
+            return ret;
+        }
+    }
 
-        /* Check ASID/MMID, virtual page number & size */
-        tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
-        if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
-            /* TLB match */
-            int n = !!(address & mask & ~(mask >> 1));            if (env_archcpu(env)->ip19_io4_window) {
-                /*
-                 * A user mapping of a device page (for example flashio's
-                 * /dev/mmem mapping of the CC RTC) is reached through a
-                 * TLB entry whose cache algorithm is uncached.  Remember
-                 * that so the IP19 device-window decode can distinguish
-                 * it from an ordinary cached reference to the same low
-                 * physical RAM page.
-                 */
-                env_archcpu(env)->ip19_tlb_uncached =
-                    (n ? tlb->C1 : tlb->C0) == 2;
-            }
-            /* Check access rights */
-            if (!(n ? tlb->V1 : tlb->V0)) {
-                return TLBRET_INVALID;
-            }
-            if (access_type == MMU_INST_FETCH && (n ? tlb->XI1 : tlb->XI0)) {
-                return TLBRET_XI;
-            }
-            if (access_type == MMU_DATA_LOAD && (n ? tlb->RI1 : tlb->RI0)) {
-                return TLBRET_RI;
-            }
-            if (access_type != MMU_DATA_STORE || (n ? tlb->D1 : tlb->D0)) {
-                *physical = tlb->PFN[n] | (address & (mask >> 1));
-                *prot = PAGE_READ;
-                if (n ? tlb->D1 : tlb->D0) {
-                    *prot |= PAGE_WRITE;
-                }
-                if (!(n ? tlb->XI1 : tlb->XI0)) {
-                    *prot |= PAGE_EXEC;
-                }
-                return TLBRET_MATCH;
-            }
-            return TLBRET_DIRTY;
+    for (i = 0; i < env->tlb->tlb_in_use; i++) {
+        int ret = r4k_map_entry(env, &env->tlb->mmu.r4k.tlb[i], address,
+                                MMID, mi, access_type, physical, prot);
+        if (ret != TLBRET_NOMATCH) {
+            env->r4k_last_tlb = i;
+            return ret;
         }
     }
     return TLBRET_NOMATCH;
@@ -543,6 +568,7 @@ static void fixed_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb->nb_tlb = 1 + ((def->CP0_Config1 >> CP0C1_MMU) & 63);
+    env->r4k_last_tlb = -1;
     env->tlb->map_address = &r4k_map_address;
     env->tlb->helper_tlbwi = r4k_helper_tlbwi;
     env->tlb->helper_tlbwr = r4k_helper_tlbwr;
