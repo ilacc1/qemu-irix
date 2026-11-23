@@ -1318,6 +1318,7 @@ struct ArchCPU {
     bool ip19_pte_base_shared;
     bool ip19_io4_window;
     bool ip19_tlb_uncached;
+    uint64_t ip19_ram_size;
 };
 
 /**

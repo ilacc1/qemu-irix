@@ -1,0 +1,183 @@
+IP19 XL SMP/TLB and high-memory investigation plan
+===================================================
+
+Status: analysis only at time of writing; no fixes applied. The running
+high-value QEMU must not be touched. Tests must use a separate disk copy and
+a separate headless QEMU instance.
+
+Scope
+-----
+Item 2: QEMU MIPS SMP/TLB race
+Item 4: 8 GiB / high physical address translation
+
+Do not treat these as proven causes yet. The cc1plus SIGBUS log has no guest
+backtrace, core, swap state, or kernel error capture.
+
+Item 2 - SMP/TLB race
+---------------------
+
+Observed/known facts
+--------------------
+- IRIX runs with up to 28 vCPUs under MTTCG; failures are reported at high
+  parallel build load and disappear when retried alone or at low parallelism.
+- Scheduler-clock interrupt loss and EPC DUART input loss were observed in
+  one 28-vCPU run. A later run did not reproduce lost scheduler interrupts.
+- The IP19 KPTE workaround is emulator-specific and stateful:
+  * `ip19_install_kpte_entry()` synthesises 16 KiB TLB entries from the
+    guest kernel's kptbl pointer.
+  * It writes TLB index 1 and calls `cpu_mips_tlb_flush()`.
+  * The kernel pointer is read from guest physical memory on the miss path.
+    There is no versioning/generation check that the pointer still describes
+    the current kernel mapping.
+  * It can replace an entry if the index-1 ownership test is incomplete.
+- `r4k_last_tlb` is per-vCPU and the full entry is revalidated on each use;
+  stale-cache corruption is not currently suspected, but it must be tested
+  alongside guest tlbwi/tlbinv and ASID changes.
+- Guest TLB shootdowns depend on CC SENDINT delivery. Lost interrupts under
+  high vCPU counts could leave a CPU with a stale translation.
+
+Hypotheses to test, in order
+----------------------------
+H2.1 The KPTE workaround overwrites or fails to preserve a legitimate
+     guest-owned TLB entry under SMP timing.
+H2.2 The KPTE pointer/mapping is stale or ambiguous after kernel context or
+     KPTE-window changes; a per-CPU synthetic mapping becomes wrong.
+H2.3 A guest-initiated TLB invalidation/shootdown is missed or delayed enough
+     that a stale translation is used.
+H2.4 A high-address TLB entry (8 GiB guest) is translated correctly in the
+     normal path but the KPTE workaround generates an out-of-range or
+     aliased PFN near/above 512 MiB or 4 GiB.
+H2.5 The r4k last-hit cache is safe but exposes a pre-existing bad guest TLB
+     entry sooner; it should be tested as a separate variable.
+
+Diagnostics to add (IP19-gated, removable)
+------------------------------------------
+D2.1 TLB fill/miss trace with CPU index, ASID/MMID, virtual address, physical
+     address, TLB index, PageMask, and access type.
+D2.2 KPTE trace: kptbl pointer, installed/mini window, chosen base, computed
+     physical pages, whether index 1 was guest-owned, and whether an entry
+     was replaced/rejected.
+D2.3 Assertions or counters:
+     - physical page <= PAMask and within RAM;
+     - no 32 KiB KPTE pair straddles RAM end;
+     - synthetic entry does not overwrite a non-KPTE guest entry;
+     - no PFN wrap at 4 GiB or 8 GiB.
+D2.4 Periodic counters per vCPU: KPTE installs, index-1 rejections, TLB
+     invalidations, ASID changes, and TLB fills.
+D2.5 Test with the last-hit cache both enabled and bypassed by forcing a
+     full scan, to separate it from the KPTE workaround.
+
+Validation matrix for item 2
+----------------------------
+- CPU counts: 1, 4, 24, 28.
+- Build jobs: -j1, -j14, -j20, -j24, -j28.
+- Same workload and disk image for every run.
+- Record guest swap/free memory, `vmstat`, `dmesg`, and any cc1plus core.
+- Compare failure threshold to job count and vCPU count independently.
+- Acceptance: repeated runs at high job count without SIGBUS, plus no TLB
+  diagnostics showing out-of-range PFNs or guest-entry replacement.
+
+Fix stages
+----------
+F2.1 First fix the KPTE ownership and bounds checks; this is smaller and
+     overlaps item 4.
+F2.2 Then make the KPTE workaround use a safe translation slot/cache rather
+     than an arbitrary guest TLB index if diagnostics confirm overwrite.
+F2.3 Then investigate missed shootdowns using the CC/SENDINT trace.
+F2.4 Only after those are ruled out, change core TLB/ASID behaviour.
+
+Item 4 - 8 GiB / high-address translation
+-----------------------------------------
+
+Observed/known facts
+--------------------
+- `PABITS`/`PAMask` on MIPS64 support high physical addresses; the r4k TLB
+  PFN fields are 64-bit. The basic width is not the problem.
+- IP19-specific high-address restrictions exist in the KPTE workaround:
+  * `ip19_kptbl_ptr()` accepts the kernel kptbl physical pointer only below
+    0x20000000 (512 MiB), despite an 8 GiB guest. See
+    `target/mips/tcg/system/tlb_helper.c` around the KPTE workaround.
+  * `ip19_install_kpte_entry()` adds offsets to `kptbl_phys` without checking
+    that the resulting page pair remains within RAM/PAMask.
+  * The supported KPTE windows are a fixed list; a high-memory kernel may use
+    a different PTEBase/window.
+- QEMU device-window translation is limited to the low local/IO4/GIO windows;
+  those are not relevant to ordinary high RAM but can hide a bad physical
+  mapping if the guest accesses a device alias.
+- The four-MC3 change exposes four configuration buses but currently uses a
+  flat backing RAM region. This is not itself an address-translation source.
+
+Hypotheses to test
+------------------
+H4.1 kptbl is allocated above 512 MiB in the 8 GiB guest, so the KPTE
+     workaround silently declines and the kernel takes repeated misses or
+     wrong mappings.
+H4.2 kptbl + KPTE offset crosses RAM/PAMask or wraps, producing an invalid
+     synthetic mapping.
+H4.3 The guest uses a KPTE window not covered by the fixed IP19 list.
+H4.4 A high physical page is mapped correctly in the normal TLB path, but
+     data corruption comes from the flat MC3 backing/configuration rather
+     than translation.
+
+Diagnostics/tests
+-----------------
+D4.1 Log every accepted/rejected kptbl pointer with its physical address and
+     the configured RAM size/PAMask.
+D4.2 Log the first physical address above 512 MiB, 4 GiB, and 6 GiB that the
+     guest maps or accesses; verify PFN and backing.
+D4.3 Build an isolated 8 GiB guest test that forces memory allocation and
+     runs parallel cc1plus; capture whether kptbl moves above 512 MiB.
+D4.4 Add temporary assertions for:
+     - physical address <= PAMask;
+     - physical address < machine->ram_size;
+     - KPTE pair start/end within RAM;
+     - no overflow in `phys + offset`.
+D4.5 Test low-memory (512 MiB, 2 GiB, 4 GiB) and 8 GiB separately; the
+     low-memory paths must be unchanged.
+
+Fix stages
+----------
+F4.1 Relax the kptbl 512 MiB cap to the actual RAM/PAMask limit, while keeping
+     alignment and readability validation.
+F4.2 Bounds-check the KPTE pair and reject an out-of-range synthesis.
+F4.3 Add the correct high-memory KPTE window/PTEBase if the guest uses one.
+F4.4 Verify with 8 GiB guest and high allocations; then re-run item 2 tests.
+
+Test environment discipline
+---------------------------
+- Never use the currently running instance's monitor, disk, NVRAM, or sockets.
+- Use a separate copy/overlay of `sgi/ip19-main.chd.min`.
+- Headless, no network, unique serial/monitor sockets and NVRAM.
+- Use timeout and record the test PID; stop only that test instance.
+- Keep temporary images/logs under `/tmp/qemu-irix` and delete them afterwards.
+
+Decision on 14-job build cap
+----------------------------
+Do not accept 14 as a permanent 14-CPU limitation. The evidence is a
+high-parallel-load failure with a mitigation, not proof that 14 vCPUs is an
+emulator limit. Use 14 only as a temporary unattended-build safety cap while
+the item 2/4 diagnostics are run. Press for 20-24 jobs after the KPTE and
+high-address checks are fixed; only return to -j28 with repeated clean runs.
+
+Implementation status (2026-11-23)
+---------------------------------
+- F4.1/F4.2 implemented: `ip19_kptbl_ptr()` now uses the actual guest RAM
+  limit instead of the 512 MiB cap; `ip19_install_kpte_entry()` bounds-checks
+  the synthesized KPTE pair and clears the r4k last-hit index.
+- `MIPSCPU.ip19_ram_size` is populated by the IP19 machine.
+- Build succeeds.
+- Isolated minimal-image test: copy of `sgi/ip19-main.chd.min`, headless,
+  no network, 24 vCPUs, 8 GiB, four-MC3 XL. PROM memory test passed and
+  reported 8192 MiB; the guest reached `kenobi console login:`. The PROM
+  reported 23 processors; CPU 22 remained at `bfc01a50` in the CC UART wait
+  path. This is the separate startup-enumeration issue, not a memory-test
+  failure.
+- Additional isolated 4-vCPU/8-GiB minimal-image test passed: memory test
+  passed, 8192 MiB, 4 processors.
+- CPU detection fix: the CC self-test writes 0xffff to IGRMASK; the model had
+  treated any value with bit 0 set as a bootmaster claim. Claim now requires
+  exactly IGR_MASTER. The bootmaster alive bitmap is pre-seeded for all
+  configured CPUs, and BOOT_LEVEL stays visible until a CPU joins the slave
+  group. Clean isolated 24-vCPU/8-GiB/four-MC3 test reached login with
+  Enabled 24 processors.
+- Running high-value PID was not touched.

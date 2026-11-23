@@ -21,6 +21,8 @@ typedef enum SgiMC3Interleave {
 
 SgiMC3State *sgi_mc3_create(MemoryRegion *ram, uint64_t ram_size,
                             SgiMC3Interleave interleave);
+SgiMC3State *sgi_mc3_create_at(MemoryRegion *ram, uint64_t ram_size,
+                               SgiMC3Interleave interleave, hwaddr phys_base);
 void sgi_mc3_attach_ram(SgiMC3State *s, MemoryRegion *ram);
 bool sgi_mc3_configure_ram(SgiMC3State *s, uint64_t ram_size,
                            SgiMC3Interleave interleave);

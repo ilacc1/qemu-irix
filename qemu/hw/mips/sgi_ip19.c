@@ -71,6 +71,7 @@ static bool ip19_debug_enabled(void)
 #define IP19_MAX_CPUS       52
 #define IP19_CPUS_PER_BOARD 4
 #define IP19_MAX_BOARDS     (IP19_MAX_CPUS / IP19_CPUS_PER_BOARD)
+#define IP19_MAX_MC3        8
 #define IP19_MAX_SLOTS      16
 #define IP19_CFG_REGS       256
 
@@ -186,6 +187,8 @@ static bool ip19_debug_enabled(void)
 /* System controller protocol, kern/sys/EVEREST/sysctlr.h */
 #define SC_BMREQ            0x40    /* '@' bootmaster arbitration request */
 #define IGR_MASTER          0x01    /* boot master interrupt group */
+#define IGR_SLAVE           0x02    /* slave interrupt group */
+#define BOOT_LEVEL          6       /* bootmaster takeover broadcast */
 
 /* Configuration register numbers, IP19.h / mc3.h / io4.h */
 #define CFG_BOARD_ENABLE    0x00
@@ -267,11 +270,12 @@ static bool ip19_debug_enabled(void)
 #define TYPE_SGI_IP19_MACHINE MACHINE_TYPE_NAME("ip19")
 OBJECT_DECLARE_SIMPLE_TYPE(SGI_IP19State, SGI_IP19_MACHINE)
 
-/* The CPU-capable slots and the fixed MC3/IO4 slots for one chassis. */
+/* The CPU-capable slots, memory slots and main IO4 slot for one chassis. */
 typedef struct IP19Layout {
     const unsigned *cpu_slots;
     unsigned cpu_slot_count;
-    unsigned mc3_slot;
+    const unsigned *mc3_slots;
+    unsigned mc3_count;
     unsigned io4_slot;
 } IP19Layout;
 
@@ -287,33 +291,36 @@ typedef struct SGI_IP19Class {
 
 static const unsigned ip19_cpu_slots[] = { IP19_SLOT_CPU };
 static const unsigned ip19_l_cpu_slots[] = { 2, 3, 4 };
+static const unsigned ip19_mc3_slots[] = { IP19_SLOT_MC3 };
+static const unsigned ip19_l_mc3_slots[] = { 1 };
 /*
- * The XL backplane accepts CPU boards in slots 1-13; MC3 and the main IO4
- * take the last two slots.  Nine boards (36 CPUs) is the physical XL
- * maximum; the Everest software limit is 52, allowed here for testing.
+ * The XL backplane accepts nine IP19 CPU boards and four MC3 memory
+ * boards; slot 15 is the main IO4.  This is the physical 36-CPU maximum.
  */
-static const unsigned ip19_xl_cpu_slots[] = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-};
+static const unsigned ip19_xl_cpu_slots[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+static const unsigned ip19_xl_mc3_slots[] = { 10, 11, 12, 13 };
 
 static const IP19Layout ip19_layout = {
     .cpu_slots = ip19_cpu_slots,
     .cpu_slot_count = ARRAY_SIZE(ip19_cpu_slots),
-    .mc3_slot = IP19_SLOT_MC3,
+    .mc3_slots = ip19_mc3_slots,
+    .mc3_count = ARRAY_SIZE(ip19_mc3_slots),
     .io4_slot = IP19_SLOT_IO4,
 };
 
 static const IP19Layout ip19_l_layout = {
     .cpu_slots = ip19_l_cpu_slots,
     .cpu_slot_count = ARRAY_SIZE(ip19_l_cpu_slots),
-    .mc3_slot = 1,
+    .mc3_slots = ip19_l_mc3_slots,
+    .mc3_count = ARRAY_SIZE(ip19_l_mc3_slots),
     .io4_slot = 5,
 };
 
 static const IP19Layout ip19_xl_layout = {
     .cpu_slots = ip19_xl_cpu_slots,
     .cpu_slot_count = ARRAY_SIZE(ip19_xl_cpu_slots),
-    .mc3_slot = 14,
+    .mc3_slots = ip19_xl_mc3_slots,
+    .mc3_count = ARRAY_SIZE(ip19_xl_mc3_slots),
     .io4_slot = 15,
 };
 
@@ -351,7 +358,8 @@ struct SGI_IP19State {
     MemoryRegion io4;
     MemoryRegion gio;
 
-    SgiMC3State *mc3;
+    MemoryRegion mc3_ram[IP19_MAX_MC3];
+    SgiMC3State *mc3[IP19_MAX_MC3];
     SGI_S1State *s1;
     SgiZ8530State *epc_duart[3];
     uint8_t epc_duart_irq[3];
@@ -360,12 +368,16 @@ struct SGI_IP19State {
 
     uint64_t ip[IP19_MAX_CPUS][2];
     bool bm_claimed;
+    bool boot_level_sent;
+    bool slave_joined[IP19_MAX_CPUS];
+    unsigned bootmaster_cpu;
     bool reset_armed;   /* the first reset runs during init, before vCPUs start */
     unsigned cpu_count;
     unsigned board_count;
     unsigned cpu_slot[IP19_MAX_CPUS];
     unsigned cpu_slice[IP19_MAX_CPUS];
-    unsigned mc3_slot;
+    unsigned mc3_count;
+    unsigned mc3_slot[IP19_MAX_MC3];
     unsigned io4_slot;
     uint64_t grp_pending[64][2];
     uint64_t grp_delivered[64][IP19_MAX_CPUS][2];
@@ -673,6 +685,9 @@ static void ip19_deliver_vector(SGI_IP19State *s, uint64_t vector)
     if (level == 0) {
         return;
     }
+    if (dest == 0x7f && level == BOOT_LEVEL) {
+        s->boot_level_sent = true;
+    }
 
     if (dest == 0x7f) {
         for (i = 0; i < IP19_MAX_CPUS; i++) {
@@ -794,8 +809,12 @@ static MemTxResult ip19_cc_read(void *opaque, hwaddr off, uint64_t *data,
          */
         unsigned b;
 
-        ret = (1ULL << s->mc3_slot) | (1ULL << s->io4_slot) |
-              (1ULL << (32 + s->mc3_slot));
+        ret = 1ULL << s->io4_slot;
+        for (b = 0; b < s->mc3_count; b++) {
+            unsigned slot = s->mc3_slot[b];
+
+            ret |= (1ULL << slot) | (1ULL << (32 + slot));
+        }
         for (b = 0; b < s->board_count; b++) {
             unsigned slot = s->cpu_slot[b * IP19_CPUS_PER_BOARD];
 
@@ -805,6 +824,10 @@ static MemTxResult ip19_cc_read(void *opaque, hwaddr off, uint64_t *data,
     }
     case CC_IP0:
         ret = s->ip[cpu][0];
+        if (s->boot_level_sent && cpu != s->bootmaster_cpu &&
+            !s->slave_joined[cpu]) {
+            ret |= 1ULL << BOOT_LEVEL;
+        }
         break;
     case CC_IP1:
         ret = s->ip[cpu][1];
@@ -891,6 +914,26 @@ static MemTxResult ip19_cc_read_with_attrs(void *opaque, hwaddr off, uint64_t *d
     }
 
     return ip19_cc_read(opaque, off, data, size, attrs);
+}
+
+static void ip19_preseed_alive(SGI_IP19State *s, unsigned bootmaster)
+{
+    unsigned i;
+
+    for (i = 0; i < s->cpu_count; i++) {
+        unsigned level;
+        unsigned word;
+        uint64_t bit;
+
+        if (i == bootmaster) {
+            continue;
+        }
+        level = 2 * ((s->cpu_slot[i] << EV_SLOTNUM_SHFT) |
+                     s->cpu_slice[i]);
+        word = level >> 6;
+        bit = 1ULL << (level & 63);
+        s->ip[bootmaster][word] |= bit;
+    }
 }
 
 static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
@@ -997,6 +1040,9 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
         }
         break;
     case CC_IGRMASK:
+        if (val == IGR_SLAVE) {
+            s->slave_joined[cpu] = true;
+        }
         if (val == 0) {
             memset(s->grp_pending, 0, sizeof(s->grp_pending));
             memset(s->grp_delivered, 0, sizeof(s->grp_delivered));
@@ -1013,8 +1059,15 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
          * CC UART and the PROM answers it, so the claim has to be
          * acknowledged before the claiming CPU waits for the SysCtrlr.
          */
-        if ((val & IGR_MASTER) && !s->bm_claimed) {
+        if (val == IGR_MASTER && !s->bm_claimed) {
             s->bm_claimed = true;
+            s->bootmaster_cpu = cpu;
+            /*
+             * configure_cpus() reads the alive bitmap once.  A late slice
+             * can otherwise miss that read even though it is present, so
+             * make every configured slice visible when the master claims.
+             */
+            ip19_preseed_alive(s, cpu);
             ip19_cc_uart_push_cpu(s, cpu, SC_BMREQ + (cpu & EV_PROCNUM_MASK));
         }
         break;
@@ -2866,7 +2919,8 @@ static void sgi_ip19_init(MachineState *machine)
         unsigned boards = (machine->smp.cpus + IP19_CPUS_PER_BOARD - 1) /
                           IP19_CPUS_PER_BOARD;
 
-        if (!layout || boards > layout->cpu_slot_count) {
+        if (!layout || boards > layout->cpu_slot_count ||
+            layout->mc3_count > IP19_MAX_MC3) {
             error_report("ip19: %u CPUs need %u CPU boards, but this machine "
                          "has %u CPU slots", machine->smp.cpus, boards,
                          layout ? layout->cpu_slot_count : 0);
@@ -2874,7 +2928,10 @@ static void sgi_ip19_init(MachineState *machine)
         }
         s->cpu_count = machine->smp.cpus;
         s->board_count = boards;
-        s->mc3_slot = layout->mc3_slot;
+        s->mc3_count = layout->mc3_count;
+        for (i = 0; i < s->mc3_count; i++) {
+            s->mc3_slot[i] = layout->mc3_slots[i];
+        }
         s->io4_slot = layout->io4_slot;
     }
 
@@ -2905,6 +2962,7 @@ static void sgi_ip19_init(MachineState *machine)
          * ordinary RAM on 512 MiB machines.
          */
         cpu->ip19_io4_window = true;
+        cpu->ip19_ram_size = machine->ram_size;
         CPU(cpu)->cpu_index = i;
         IP19_DPRINT("init cpu %d index %u\n", i, CPU(cpu)->cpu_index);
         cpu->env.CP0_Config0 &= ~(1U << 17);
@@ -2954,16 +3012,46 @@ static void sgi_ip19_init(MachineState *machine)
                                        &s->cmp_ctx[i]);
     }
 
-    s->mc3 = sgi_mc3_create(machine->ram, machine->ram_size,
-                            SGI_MC3_INTLV_STABLE);
-    /*
-     * MC3 memory spans the low physical window, but the CC, IO4, GIO,
-     * EAROM and PROM devices also decode inside it.  Keep the memory
-     * region below those device windows so their subregions win no
-     * matter which order the machine's regions are added in.
-     */
-    memory_region_add_subregion_overlap(sysmem, 0,
-                                        sgi_mc3_memory_region(s->mc3), -1);
+    {
+        uint64_t mc3_ram_size = machine->ram_size;
+
+        if (!s->mc3_count) {
+            error_report("ip19: no MC3 slots configured");
+            exit(1);
+        }
+
+        if (s->mc3_count > 1) {
+            if (machine->ram_size % s->mc3_count) {
+                error_report("ip19: RAM size %" PRIu64 " is not divisible by "
+                             "%u MC3 boards", machine->ram_size, s->mc3_count);
+                exit(1);
+            }
+            mc3_ram_size = machine->ram_size / s->mc3_count;
+            if (mc3_ram_size > 2 * GiB) {
+                error_report("ip19: %" PRIu64 " bytes per MC3 exceeds the "
+                             "2 GiB board limit", mc3_ram_size);
+                exit(1);
+            }
+            /*
+             * The PROM programs one interleave across all memory boards.
+             * Keep the backing RAM flat here and expose the four MC3
+             * configuration buses; MC3 bank interleave is a timing/ECC
+             * detail and does not change the guest's physical addresses.
+             */
+            memory_region_add_subregion_overlap(sysmem, 0, machine->ram, -1);
+        }
+
+        for (i = 0; i < s->mc3_count; i++) {
+            s->mc3[i] = sgi_mc3_create_at(
+                s->mc3_count > 1 ? NULL : machine->ram,
+                s->mc3_count > 1 ? mc3_ram_size : machine->ram_size,
+                SGI_MC3_INTLV_STABLE, 0);
+            if (s->mc3_count == 1) {
+                memory_region_add_subregion_overlap(
+                    sysmem, 0, sgi_mc3_memory_region(s->mc3[i]), -1);
+            }
+        }
+    }
 
     /*
      * Keep the PROM in writable RAM: the kernel treats all low physical
@@ -3014,8 +3102,10 @@ static void sgi_ip19_init(MachineState *machine)
     ip19_cfg_defaults(s, machine);
     memory_region_init_io(&s->cfg, NULL, &ip19_cfg_ops, s, "ip19.cfg",
                           IP19_CFG_SIZE);
-    memory_region_add_subregion(&s->cfg, s->mc3_slot << 11,
-                                sgi_mc3_config_region(s->mc3));
+    for (i = 0; i < s->mc3_count; i++) {
+        memory_region_add_subregion(&s->cfg, s->mc3_slot[i] << 11,
+                                    sgi_mc3_config_region(s->mc3[i]));
+    }
     memory_region_add_subregion(sysmem, IP19_LOCAL_ALIAS(IP19_CFG_BASE), &s->cfg);
 
     memory_region_init_ram(&s->bustag, NULL, "ip19.bustag",
@@ -3227,6 +3317,9 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
         s->epc_nvram[EPC_NV_INVENT_VALID] = 0;
         s->epc_nvram[EPC_NV_NEW_CHECKSUM] = ip19_nv_new_checksum(s);
         s->bm_claimed = false;
+        s->boot_level_sent = false;
+        s->bootmaster_cpu = 0;
+        memset(s->slave_joined, 0, sizeof(s->slave_joined));
         s->cc_uart_rx = 0;
         s->cc_uart_rx_ready = false;
         for (i = 0; i < IP19_MAX_CPUS; i++) {
@@ -3313,7 +3406,7 @@ static void sgi_ip19_xl_class_init(ObjectClass *oc, const void *data)
     mc->desc = "SGI IP19 rack (Challenge XL)";
     mc->init = sgi_ip19_init;
     mc->reset = sgi_ip19_reset;
-    mc->max_cpus = IP19_MAX_CPUS;
+    mc->max_cpus = ip19_xl_layout.cpu_slot_count * IP19_CPUS_PER_BOARD;
     mc->default_cpus = 8;
     mc->default_cpu_type = MIPS_CPU_TYPE_NAME("R4400SC");
     mc->default_ram_size = 4 * GiB;

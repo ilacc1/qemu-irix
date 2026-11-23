@@ -84,6 +84,7 @@ struct SgiMC3State {
     uint64_t ram_size;
     uint64_t configured_size;
     uint64_t decode_size;
+    uint64_t phys_base;
 
     uint8_t bankenb;
     uint8_t leafctl;
@@ -212,6 +213,10 @@ static bool mc3_has_full_identity_coverage(SgiMC3State *s)
             }
 
             base = (uint64_t)bnk->base_reg << 8;
+            if (base < s->phys_base) {
+                return false;
+            }
+            base -= s->phys_base;
             ways = 1U << (bnk->if_code & 7);
             if (bnk->ip >= ways) {
                 return false;
@@ -312,7 +317,8 @@ static void mc3_commit_layout(SgiMC3State *s)
         }
     }
 
-    s->decode_size = max_end ? max_end : s->prop_ram_size;
+    s->decode_size = max_end > s->phys_base ? max_end - s->phys_base
+                                            : s->prop_ram_size;
     if (!s->decode_size) {
         s->decode_size = s->ram_size;
     }
@@ -429,7 +435,7 @@ static bool mc3_apply_interleave(SgiMC3State *s)
     bool stable = s->interleave_mode != SGI_MC3_INTLV_OPTIMAL;
     int index[SGI_MC3_NUM_BANKS];
     int num_index = 0;
-    uint64_t base = 0;
+    uint64_t base = s->phys_base;
     int i, j, b;
 
     while (!mc3_build_interleave(s, cap, stable)) {
@@ -599,6 +605,7 @@ static void mc3_apply_installed(SgiMC3State *s)
 static bool mc3_translate(SgiMC3State *s, uint64_t addr, uint64_t *backing)
 {
     unsigned leaf, bank;
+    uint64_t gaddr = addr + s->phys_base;
 
     for (leaf = 0; leaf < SGI_MC3_NUM_LEAVES; leaf++) {
         if (!(s->leafctl & (1U << leaf))) {
@@ -625,17 +632,17 @@ static bool mc3_translate(SgiMC3State *s, uint64_t addr, uint64_t *backing)
             ways = 1ULL << (bnk->if_code & 7);
             span = bnk->bytes * ways;
 
-            if (addr < base || addr >= base + span) {
+            if (gaddr < base || gaddr >= base + span) {
                 continue;
             }
 
-            line = addr >> 7;
+            line = gaddr >> 7;
             if (line % ways != bnk->ip) {
                 continue;
             }
 
             line_in_bank = (line - (base >> 7)) / ways;
-            offset = line_in_bank * 128 + (addr & 0x7f);
+            offset = line_in_bank * 128 + (gaddr & 0x7f);
             if (offset >= bnk->bytes) {
                 continue;
             }
@@ -1146,6 +1153,7 @@ static const Property mc3_properties[] = {
                        MC3_DEFAULT_RAM_SIZE),
     DEFINE_PROP_UINT8("interleave-mode", SgiMC3State, prop_interleave,
                       SGI_MC3_INTLV_STABLE),
+    DEFINE_PROP_UINT64("phys-base", SgiMC3State, phys_base, 0),
 };
 
 static void mc3_class_init(ObjectClass *klass, const void *data)
@@ -1165,8 +1173,8 @@ static const TypeInfo mc3_type_info = {
     .class_init = mc3_class_init,
 };
 
-SgiMC3State *sgi_mc3_create(MemoryRegion *ram, uint64_t ram_size,
-                            SgiMC3Interleave interleave)
+SgiMC3State *sgi_mc3_create_at(MemoryRegion *ram, uint64_t ram_size,
+                               SgiMC3Interleave interleave, hwaddr phys_base)
 {
     DeviceState *dev = qdev_new(TYPE_SGI_MC3);
 
@@ -1178,8 +1186,15 @@ SgiMC3State *sgi_mc3_create(MemoryRegion *ram, uint64_t ram_size,
                          ram_size ?: (ram ? memory_region_size(ram) :
                                       MC3_DEFAULT_RAM_SIZE));
     qdev_prop_set_uint8(dev, "interleave-mode", interleave);
+    qdev_prop_set_uint64(dev, "phys-base", phys_base);
     qdev_realize_and_unref(dev, NULL, &error_fatal);
     return SGI_MC3(dev);
+}
+
+SgiMC3State *sgi_mc3_create(MemoryRegion *ram, uint64_t ram_size,
+                            SgiMC3Interleave interleave)
+{
+    return sgi_mc3_create_at(ram, ram_size, interleave, 0);
 }
 
 static void mc3_register_types(void)

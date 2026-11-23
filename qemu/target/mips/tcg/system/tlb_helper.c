@@ -1095,12 +1095,21 @@ static bool ip19_kpte_base_for(target_ulong address, target_ulong *base,
     return false;
 }
 
+static uint64_t ip19_ram_limit(CPUMIPSState *env)
+{
+    uint64_t ram = env_archcpu(env)->ip19_ram_size;
+
+    /* PAMask is a mask; +1 makes the limit comparable to ram_size. */
+    return ram ? ram : env->PAMask + 1;
+}
+
 static bool ip19_kptbl_ptr(CPUMIPSState *env, uint64_t *out, bool *installed)
 {
     static const hwaddr addrs[] = {
         IP19_KPTBL_PTR_PADDR,
         IP19_KPTBL_PTR_PADDR_INSTALLED,
     };
+    uint64_t ram_limit = ip19_ram_limit(env);
     size_t i;
 
     for (i = 0; i < ARRAY_SIZE(addrs); i++) {
@@ -1118,7 +1127,7 @@ static bool ip19_kptbl_ptr(CPUMIPSState *env, uint64_t *out, bool *installed)
         if (top == 0xa800000000000000ULL ||
             top == 0xc000000000000000ULL ||
             top == 0x9000000000000000ULL) {
-            if (phys && phys < 0x20000000 && (phys & 0xfff) == 0) {
+            if (phys && phys < ram_limit && (phys & 0xfff) == 0) {
                 *out = v;
                 *installed = addrs[i] == IP19_KPTBL_PTR_PADDR_INSTALLED;
                 return true;
@@ -1132,7 +1141,7 @@ static bool ip19_install_kpte_entry(CPUMIPSState *env, target_ulong address)
 {
     MIPSCPU *cpu = env_archcpu(env);
     r4k_tlb_t *tlb;
-    uint64_t kptbl, kptbl_phys, phys0, phys1;
+    uint64_t kptbl, kptbl_phys, phys0, phys1, ram_limit;
     bool installed;
     target_ulong base, old_base, offset, pair, vpn;
 
@@ -1158,6 +1167,7 @@ static bool ip19_install_kpte_entry(CPUMIPSState *env, target_ulong address)
 
     /* kptbl is an XKPHYS pointer; mask to the guest physical address. */
     kptbl_phys = kptbl & env->PAMask;
+    ram_limit = ip19_ram_limit(env);
 
     /*
      * The kernel uses PageMask=0x6000 (16 KiB pages, two per TLB entry).
@@ -1166,6 +1176,11 @@ static bool ip19_install_kpte_entry(CPUMIPSState *env, target_ulong address)
      */
     pair = address & ~(target_ulong)IP19_KPTE_PAIR_MASK;
     offset = pair - base;
+    if (kptbl_phys >= ram_limit ||
+        offset > ram_limit - kptbl_phys ||
+        IP19_KPTE_HALF_SIZE > ram_limit - kptbl_phys - offset) {
+        return false;
+    }
     phys0 = (kptbl_phys + offset) & ~(hwaddr)0x3fff;
     phys1 = (kptbl_phys + offset + IP19_KPTE_HALF_SIZE) & ~(hwaddr)0x3fff;
 
@@ -1189,6 +1204,7 @@ static bool ip19_install_kpte_entry(CPUMIPSState *env, target_ulong address)
     tlb->EHINV = 0;
     tlb->PFN[0] = phys0;
     tlb->PFN[1] = phys1;
+    env->r4k_last_tlb = -1;
 
     cpu_mips_tlb_flush(env);
     return true;
