@@ -661,6 +661,39 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
 }
 
+static void tlb_flush_range_entries_locked(CPUState *cpu, int midx,
+                                            vaddr addr, vaddr len)
+{
+    CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+    CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+    size_t n = tlb_n_entries(f);
+    size_t i;
+
+    /*
+     * A large all-bits range does not need a full TLB memset: scan the
+     * direct-mapped table once and invalidate only entries whose tagged
+     * page lies in the range.  This is bounded by the TLB size, not the
+     * range length, and avoids evicting unrelated mappings.
+     */
+    for (i = 0; i < n; i++) {
+        CPUTLBEntry *entry = &f->table[i];
+        vaddr page = entry->addr_read & TARGET_PAGE_MASK;
+
+        if (page >= addr && page - addr < len &&
+            tlb_flush_entry_mask_locked(entry, page, -1)) {
+            tlb_n_used_entries_dec(cpu, midx);
+        }
+    }
+    for (i = 0; i < CPU_VTLB_SIZE; i++) {
+        CPUTLBEntry *entry = &d->vtable[i];
+        vaddr page = entry->addr_read & TARGET_PAGE_MASK;
+
+        if (page >= addr && page - addr < len) {
+            tlb_flush_entry_mask_locked(entry, page, -1);
+        }
+    }
+}
+
 static void tlb_flush_range_locked(CPUState *cpu, int midx,
                                    vaddr addr, vaddr len,
                                    unsigned bits)
@@ -679,7 +712,14 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
      * If @len is larger than the tlb size, then it will take longer to
      * test all of the entries in the TLB than it will to flush it all.
      */
-    if (mask < f->mask || len > f->mask) {
+    if (len > f->mask && bits >= target_long_bits()) {
+        tlb_debug("range invalidation midx %d ("
+                  "%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                  midx, addr, len);
+        tlb_flush_range_entries_locked(cpu, midx, addr, len);
+        return;
+    }
+    if (mask < f->mask) {
         tlb_debug("forcing full flush midx %d ("
                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
                   midx, addr, mask, len);

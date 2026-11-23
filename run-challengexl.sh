@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# IP19 Challenge XL (Everest) launcher: 28 CPUs (7 boards), 8 GB default.
+# IP19 Challenge XL (Everest) launcher: 24 CPUs (6 boards), 8 GB default.
 #
 # Headless console/monitor harness:
 #   IRIX_HEADLESS=1 IRIX_DISK=... ./run-challengexl.sh
@@ -24,9 +24,9 @@ PROM="$DIR/sgi/challenge/ip19prom.bin"
 DISK="$IRIX_DISK"
 CD="$IRIX_CD"
 DISK_FORMAT="${IRIX_DISK_FORMAT:-chd}"
-SMP="${IRIX_SMP:-28}"
-# Memory lives on the MC3 boards, not on the IP19 CPU boards.  The current
-# single-MC3 model accepts at most 8 GiB; more needs a multi-MC3 model.
+SMP="${IRIX_SMP:-24}"
+# Memory lives on the MC3 boards, not on the IP19 CPU boards.  The XL model
+# exposes four MC3s with a flat 8 GiB backing.
 RAM="${IRIX_RAM:-8G}"
 DISPLAY_MODE="${IRIX_DISPLAY:-gtk,zoom-to-fit=on}"
 MON_SOCK="${IRIX_MONITOR:-$DIR/run/ip19xl-mon.sock}"

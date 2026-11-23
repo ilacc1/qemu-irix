@@ -607,6 +607,62 @@ void cpu_mips_tlb_flush(CPUMIPSState *env)
     env->tlb->tlb_in_use = env->tlb->nb_tlb;
 }
 
+/*
+ * An ASID change invalidates only non-global guest mappings.  Flush those
+ * virtual ranges rather than the entire softmmu TLB, preserving kernel and
+ * other global mappings across address-space switches.
+ */
+void mips_tlb_flush_asid(CPUMIPSState *env)
+{
+    CPUState *cs = env_cpu(env);
+    int idx;
+
+    for (idx = 0; idx < env->tlb->tlb_in_use; idx++) {
+        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
+        target_ulong mask;
+        target_ulong addr;
+        target_ulong end;
+        target_ulong n;
+
+        if (tlb->G) {
+            continue;
+        }
+
+        mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+        if (tlb->V0) {
+            addr = tlb->VPN & ~mask;
+#if defined(TARGET_MIPS64)
+            if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {
+                addr |= 0x3FFFFF0000000000ULL;
+            }
+#endif
+            end = addr | (mask >> 1);
+            if (addr < end) {
+                n = (end - addr + TARGET_PAGE_SIZE - 1) / TARGET_PAGE_SIZE;
+                tlb_flush_range_by_mmuidx(cs, addr, n * TARGET_PAGE_SIZE,
+                                          (1 << NB_MMU_MODES) - 1,
+                                          TARGET_LONG_BITS);
+            }
+        }
+        if (tlb->V1) {
+            addr = (tlb->VPN & ~mask) | ((mask >> 1) + 1);
+#if defined(TARGET_MIPS64)
+            if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {
+                addr |= 0x3FFFFF0000000000ULL;
+            }
+#endif
+            end = addr | mask;
+            if (addr <= end) {
+                n = (end - addr) / TARGET_PAGE_SIZE + 1;
+                tlb_flush_range_by_mmuidx(cs, addr, n * TARGET_PAGE_SIZE,
+                                          (1 << NB_MMU_MODES) - 1,
+                                          TARGET_LONG_BITS);
+            }
+        }
+    }
+    env->r4k_last_tlb = -1;
+}
+
 static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
                                 MMUAccessType access_type, int tlb_error)
 {
