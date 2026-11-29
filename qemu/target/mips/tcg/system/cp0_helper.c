@@ -1117,7 +1117,7 @@ void helper_mtc0_entryhi(CPUMIPSState *env, target_ulong arg1)
     /* If the ASID changes, flush qemu's TLB.  */
     if ((old & env->CP0_EntryHi_ASID_mask) !=
         (val & env->CP0_EntryHi_ASID_mask)) {
-        mips_tlb_flush_asid(env);
+        tlb_flush(env_cpu(env));
     }
 }
 
