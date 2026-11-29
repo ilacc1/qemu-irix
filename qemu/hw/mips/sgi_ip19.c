@@ -368,6 +368,7 @@ struct SGI_IP19State {
 
     uint64_t ip[IP19_MAX_CPUS][2];
     bool bm_claimed;
+    bool bmreq_sent;
     bool boot_level_sent;
     bool slave_joined[IP19_MAX_CPUS];
     unsigned bootmaster_cpu;
@@ -685,9 +686,6 @@ static void ip19_deliver_vector(SGI_IP19State *s, uint64_t vector)
     if (level == 0) {
         return;
     }
-    if (dest == 0x7f && level == BOOT_LEVEL) {
-        s->boot_level_sent = true;
-    }
 
     if (dest == 0x7f) {
         for (i = 0; i < IP19_MAX_CPUS; i++) {
@@ -767,6 +765,38 @@ static void ip19_cc_uart_push_cpu(SGI_IP19State *s, unsigned cpu, uint8_t ch)
         s->cc_uart_rxq[cpu][s->cc_uart_rxq_head[cpu]] = ch;
         s->cc_uart_rxq_head[cpu] = next;
     }
+}
+
+/*
+ * configure_cpus() samples the alive bits once.  Under MTTCG the
+ * bootmaster can reach that sample before every slave vCPU has run its
+ * PROM slave path, so hold the SysCtrlr request until the real alive
+ * interrupts have arrived.
+ */
+static void ip19_maybe_send_bmreq(SGI_IP19State *s)
+{
+    unsigned bm = s->bootmaster_cpu;
+    unsigned i;
+
+    if (!s->bm_claimed || s->bmreq_sent) {
+        return;
+    }
+    for (i = 0; i < s->cpu_count; i++) {
+        unsigned level;
+        uint64_t bit;
+
+        if (i == bm) {
+            continue;
+        }
+        level = 2 * ((s->cpu_slot[i] << EV_SLOTNUM_SHFT) |
+                     s->cpu_slice[i]);
+        bit = 1ULL << (level & 63);
+        if (!(s->ip[bm][level >> 6] & bit)) {
+            return;
+        }
+    }
+    s->bmreq_sent = true;
+    ip19_cc_uart_push_cpu(s, bm, SC_BMREQ + (bm & EV_PROCNUM_MASK));
 }
 
 static void ip19_cc_uart_irq(SGI_IP19State *s, unsigned cpu)
@@ -916,26 +946,6 @@ static MemTxResult ip19_cc_read_with_attrs(void *opaque, hwaddr off, uint64_t *d
     return ip19_cc_read(opaque, off, data, size, attrs);
 }
 
-static void ip19_preseed_alive(SGI_IP19State *s, unsigned bootmaster)
-{
-    unsigned i;
-
-    for (i = 0; i < s->cpu_count; i++) {
-        unsigned level;
-        unsigned word;
-        uint64_t bit;
-
-        if (i == bootmaster) {
-            continue;
-        }
-        level = 2 * ((s->cpu_slot[i] << EV_SLOTNUM_SHFT) |
-                     s->cpu_slice[i]);
-        word = level >> 6;
-        bit = 1ULL << (level & 63);
-        s->ip[bootmaster][word] |= bit;
-    }
-}
-
 static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
                                  unsigned size, MemTxAttrs attrs)
 {
@@ -1000,6 +1010,11 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
          * (slot << 2) | cpu.
          */
         ip19_deliver_vector(s, val);
+        if ((val & 0x7f) == 0x7f &&
+            ((val >> 8) & 0x7f) == BOOT_LEVEL) {
+            s->boot_level_sent = true;
+        }
+        ip19_maybe_send_bmreq(s);
         break;
     case CC_IP0:
         s->ip[cpu][0] = val;
@@ -1054,21 +1069,15 @@ static MemTxResult ip19_cc_write(void *opaque, hwaddr off, uint64_t val,
             }
         }
         /*
-         * Joining the master group is the boot master claim.  The
-         * system controller addresses the claiming processor over the
-         * CC UART and the PROM answers it, so the claim has to be
-         * acknowledged before the claiming CPU waits for the SysCtrlr.
+         * Joining the master group is the boot master claim.  Do not
+         * answer it until every slave has reported alive, because the
+         * PROM samples the alive bitmap once before deciding how many
+         * processors to configure.
          */
         if (val == IGR_MASTER && !s->bm_claimed) {
             s->bm_claimed = true;
             s->bootmaster_cpu = cpu;
-            /*
-             * configure_cpus() reads the alive bitmap once.  A late slice
-             * can otherwise miss that read even though it is present, so
-             * make every configured slice visible when the master claims.
-             */
-            ip19_preseed_alive(s, cpu);
-            ip19_cc_uart_push_cpu(s, cpu, SC_BMREQ + (cpu & EV_PROCNUM_MASK));
+            ip19_maybe_send_bmreq(s);
         }
         break;
     case CC_ILE:
@@ -3317,9 +3326,10 @@ static void sgi_ip19_reset(MachineState *machine, ResetType type)
         s->epc_nvram[EPC_NV_INVENT_VALID] = 0;
         s->epc_nvram[EPC_NV_NEW_CHECKSUM] = ip19_nv_new_checksum(s);
         s->bm_claimed = false;
+        s->bmreq_sent = false;
         s->boot_level_sent = false;
-        s->bootmaster_cpu = 0;
         memset(s->slave_joined, 0, sizeof(s->slave_joined));
+        s->bootmaster_cpu = 0;
         s->cc_uart_rx = 0;
         s->cc_uart_rx_ready = false;
         for (i = 0; i < IP19_MAX_CPUS; i++) {
