@@ -55,7 +55,7 @@ done
 
 mkdir -p "$UBUNTU_STAGE/sgi"
 rsync -a --exclude '*.bk' --exclude '*.min' --exclude '*.gz' \
-      --exclude 'ip19-nvram.bin' \
+      --exclude 'ip19-nvram-xl*.bin' --exclude 'io4prom.flash' \
       "$ROOT_DIR/sgi/indy" "$ROOT_DIR/sgi/challenge" "$UBUNTU_STAGE/sgi/"
 cp "$ROOT_DIR/run-irix.sh" "$ROOT_DIR/run-irix53.sh" \
    "$ROOT_DIR/run-challenge.sh" "$ROOT_DIR/run-challengel.sh" \
@@ -111,7 +111,7 @@ if [ "$WITH_WINDOWS" -eq 1 ]; then
 
     mkdir -p "$WIN_STAGE/sgi"
     rsync -a --exclude '*.bk' --exclude '*.min' --exclude '*.gz' \
-          --exclude 'ip19-nvram.bin' \
+          --exclude 'ip19-nvram-xl*.bin' --exclude 'io4prom.flash' \
           "$ROOT_DIR/sgi/indy" "$ROOT_DIR/sgi/challenge" "$WIN_STAGE/sgi/"
     # CRLF for everything cmd.exe parses (normalize first: repo copies
     # may be LF or CRLF depending on checkout settings).

@@ -30,5 +30,11 @@
 *~
 /sgi/*.corrupt
 
+# Generated IP19 runtime state, seeded from the tracked NVRAM images
+/sgi/*.chd.*
+/sgi/**/*.bk
+/sgi/challenge/ip19-nvram-xl*.bin
+/sgi/challenge/io4prom.flash
+
 # Editor swap files
 *.swp

@@ -53,10 +53,11 @@ if not "%IRIX_RAM%"=="" set "RAM=%IRIX_RAM%"
 if "%RAM%"=="" set "RAM=4G"
 rem Temporary default while debugging PROM boot failures.
 if "%IRIX_MONITOR%"=="" set "IRIX_MONITOR=tcp:127.0.0.1:4445,server=on,wait=off"
-rem NVRAM writes enabled (the read-only switch must be absent) to a file
-rem private to the two-board machine, matching run-challengel.sh.
-set "IP19_NVRAM_READONLY="
-if not defined IP19_NVRAM_FILE set "IP19_NVRAM_FILE=%BASE%sgi\challenge\ip19-nvram-l.bin"
+rem Keep mutable NVRAM under the ignored run tree, seeded once from the
+rem tracked image.  Set IP19_NVRAM_READONLY=1 for a read-only boot.
+if not defined IP19_NVRAM_FILE set "IP19_NVRAM_FILE=%BASE%run\nvram\ip19-nvram-l-%SMP%-%RAM%.bin"
+if not exist "%BASE%run\nvram" mkdir "%BASE%run\nvram" >nul 2>&1
+if not exist "%IP19_NVRAM_FILE%" if exist "%BIOS_DIR%\ip19-nvram-l.bin" copy /y "%BIOS_DIR%\ip19-nvram-l.bin" "%IP19_NVRAM_FILE%" >nul 2>&1
 rem Match the SGI_* defaults exported by run-challengel.sh.
 if not defined SGI_CHD_CACHE_MB set "SGI_CHD_CACHE_MB=256"
 if not defined SGI_IDLE_SPIN set "SGI_IDLE_SPIN=1"

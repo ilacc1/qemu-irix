@@ -53,7 +53,11 @@ if not "%IRIX_RAM%"=="" set "RAM=%IRIX_RAM%"
 if "%RAM%"=="" set "RAM=2G"
 rem Temporary default while debugging PROM boot failures.
 if "%IRIX_MONITOR%"=="" set "IRIX_MONITOR=tcp:127.0.0.1:4445,server=on,wait=off"
-if not defined IP19_NVRAM_READONLY set "IP19_NVRAM_READONLY=1"
+rem Keep mutable NVRAM under the ignored run tree, seeded once from the
+rem tracked image.  Set IP19_NVRAM_READONLY=1 for a read-only boot.
+if not defined IP19_NVRAM_FILE set "IP19_NVRAM_FILE=%BASE%run\nvram\ip19-nvram-%SMP%-%RAM%.bin"
+if not exist "%BASE%run\nvram" mkdir "%BASE%run\nvram" >nul 2>&1
+if not exist "%IP19_NVRAM_FILE%" if exist "%BIOS_DIR%\ip19-nvram.bin" copy /y "%BIOS_DIR%\ip19-nvram.bin" "%IP19_NVRAM_FILE%" >nul 2>&1
 rem Match the SGI_* defaults exported by run-challenge.sh.
 if not defined SGI_CHD_CACHE_MB set "SGI_CHD_CACHE_MB=256"
 if not defined SGI_IDLE_SPIN set "SGI_IDLE_SPIN=1"

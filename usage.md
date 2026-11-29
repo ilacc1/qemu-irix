@@ -59,10 +59,14 @@ Notes:
 
 ## IP19 NVRAM
 
+The launchers keep mutable guest NVRAM under the ignored `run/nvram/`
+directory.  On first use they copy the tracked seed image from
+`sgi/challenge/` into that directory, then run from the writable copy.
+
 | Variable | Launchers | Default | Meaning |
 | --- | --- | --- | --- |
-| `IP19_NVRAM_READONLY` | IP19 sh | set (`1`) | If set at all, the guest NVRAM/EAROM is not written back |
-| `IP19_NVRAM_FILE` | IP19 sh | `ip19-nvram.bin` beside `io4prom.bin` | NVRAM/EAROM backing file |
+| `IP19_NVRAM_READONLY` | IP19 (sh, bat) | unset | If set at all, the guest NVRAM/EAROM is not written back |
+| `IP19_NVRAM_FILE` | IP19 (sh, bat) | `run/nvram/ip19-nvram-<smp>-<ram>.bin` (L/XL add `-l`/`-xl`) | NVRAM/EAROM backing file |
 
 
 ## Machine and memory variables

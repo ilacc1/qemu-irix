@@ -38,12 +38,18 @@ NET="${IRIX_NET:-tap}"
 NET_PORT="${IRIX_NET_PORT:-2323}"
 TAP_IF="${IRIX_TAP_IF:-tap-iris}"
 CONSOLE="${IRIX_CONSOLE:-window}"
-IP19_NVRAM_READONLY=1
 USER_ARGS=("$@")
-# Each CPU/memory configuration keeps its own NVRAM: the saved inventory
-# describes the boards and CPUs it booted with, and reusing it after a
-# topology change can leave boards disabled.
-export IP19_NVRAM_FILE="${IP19_NVRAM_FILE:-$DIR/sgi/challenge/ip19-nvram-xl-${SMP}-${RAM}.bin}"
+# Each CPU/memory configuration keeps its own mutable NVRAM under the
+# ignored run tree, seeded once from the tracked image.  Set
+# IP19_NVRAM_READONLY=1 for a read-only boot.
+NVRAM_SEED="$DIR/sgi/challenge/ip19-nvram.bin"
+NVRAM="${IP19_NVRAM_FILE:-$DIR/run/nvram/ip19-nvram-xl-${SMP}-${RAM}.bin}"
+if [ ! -f "$NVRAM" ] && [ -f "$NVRAM_SEED" ]; then
+  mkdir -p "$(dirname "$NVRAM")" 2>/dev/null
+  cp "$NVRAM_SEED" "$NVRAM" 2>/dev/null ||
+    echo "WARNING: cannot seed NVRAM at $NVRAM" >&2
+fi
+export IP19_NVRAM_FILE="$NVRAM"
 export SGI_CHD_CACHE_MB="${SGI_CHD_CACHE_MB:-256}"
 
 export SGI_IDLE_SPIN="${SGI_IDLE_SPIN:-1}"
