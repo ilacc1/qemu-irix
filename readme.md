@@ -85,6 +85,12 @@ See also - **[usage.md](usage.md)** for detailed cli / env options.
 
 ## What's new
 
+### What's new in 0.1.6
+ - ChallengeXL reliably starts with 16+ CPUs
+ - ip19 supports multiple memory controller boards
+ - CC/LED fixes to support multiple ip19 boards
+ - TLB performance optimisation
+
 ### What's new in 0.1.5
  - Refactored source tree to push noisy qemu root folder one level down.
  - Support for 4 R4400 CPUs on IP19, and up to two IP19 boards 
